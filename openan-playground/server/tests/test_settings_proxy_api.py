@@ -22,17 +22,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from openan_debug.config import Settings
-from openan_debug.db import init_db, make_engine
+from openan_debug.db import SERVICE_URL_DEFAULTS, init_db, make_engine
 from openan_debug.models import RequestLog
 from openan_debug.routers import debug_proxy_router
+from openan_debug.routers.settings_router import FIELD_TO_KEY
 from tests.conftest import auth_header
 
-DEFAULT_URLS = {
-    "registryUrl": "http://127.0.0.1:5000",
-    "orchestrationUrl": "http://127.0.0.1:5001",
-    "executionHostUrl": "http://127.0.0.1:8080",
-    "ontologyUrl": "http://127.0.0.1:8787",
-}
+# 默认值以产品常量为单源（demo 拓扑经 203.0.113.10:9004 短前缀转发，db.py 有说明），
+# 这里锁定的是"字段→键"映射与"空库时返回内置默认"的行为，不是具体 IP。
+DEFAULT_URLS = {field: SERVICE_URL_DEFAULTS[key] for field, key in FIELD_TO_KEY.items()}
 
 
 def _create_user_token(client, admin_token, username="alice"):
@@ -166,12 +164,12 @@ def test_debug_proxy_json_passthrough(client, admin_token, monkeypatch):
     assert payload["kind"] == "json"
     assert payload["body"] == {"cards": ["a"]}
     assert "latencyMs" in payload
-    assert captured["url"] == "http://127.0.0.1:5000/rest/v1/registry-center/agent-cards"
+    assert captured["url"] == f"{SERVICE_URL_DEFAULTS['registry_url']}/rest/v1/registry-center/agent-cards"
     assert captured["method"] == "GET"
     with Session(client.app.state.engine) as session:
         logs = session.scalars(select(RequestLog).where(RequestLog.feature == "registry")).all()
         assert len(logs) == 1
-        assert logs[0].request_body["baseUrl"] == "http://127.0.0.1:5000"
+        assert logs[0].request_body["baseUrl"] == SERVICE_URL_DEFAULTS["registry_url"]
         assert logs[0].direction == "console"
         assert logs[0].user_id is not None
 

@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildApp } from '../src/app.js'
-import { DatabaseStructureError } from '../src/db-check.js'
+import { DatabaseStructureError, structureProblems } from '../src/db-check.js'
 import { openDb } from '../src/db.js'
 import { SAMPLE } from './helpers.js'
 
@@ -78,5 +78,15 @@ describe('the database file', () => {
     const app = await buildApp({ dbPath: file, samplePath: SAMPLE })
     await app.close()
     expect(tables(file)).toContain('my_notes')
+  })
+  it('a table the application needs but the file lacks is reported as missing', () => {
+    const reference = openDb(':memory:')
+    const target = new DatabaseSync(':memory:')
+    target.exec('CREATE TABLE llm_settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);')
+    const problems = structureProblems(target, reference)
+    expect(problems).toContain('price_data: the table is missing')
+    expect(problems).toContain('charge_discharge_strategy: the table is missing')
+    reference.close()
+    target.close()
   })
 })

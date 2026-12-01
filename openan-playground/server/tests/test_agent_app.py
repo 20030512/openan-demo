@@ -24,8 +24,30 @@ from a2a_t.core.standard_templates import SUBSCRIBE_INCIDENT_URI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from openan_debug.config import Settings
 from openan_debug.models import RequestLog
-from tests.conftest import auth_header
+from tests.conftest import TEST_ENV, auth_header
+
+
+@pytest.fixture()
+def settings(tmp_path):
+    """变体池回落链路专用：关闭数据集检索以隔离被测行为。
+
+    expanded 数据集已包含 subscribe-incident 模板 480 对样本，数据集匹配会抢在
+    变体池之前返回文本 artifact（executor._select_stub 优先级：workflow → LLM →
+    数据集 → 变体池）。本文件保护的是"种子变体 → 桩返回 / 无变体 → FAILED"，
+    数据集匹配行为由 test_dataset_retrieval.py 单独保护。
+    """
+    env_path = tmp_path / ".env"
+    env_path.write_text(TEST_ENV, encoding="utf-8")
+    return Settings(
+        db_path=tmp_path / "test.db",
+        jwt_secret="test-secret",
+        admin_password="admin-pass-01",
+        language="zh-CN",
+        env_path=env_path,
+        dataset_search=False,
+    )
 
 
 @pytest.fixture()

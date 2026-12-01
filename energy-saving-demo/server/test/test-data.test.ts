@@ -4,10 +4,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { buildApp } from '../src/app.js'
 import { standIns } from './helpers.js'
-import { isoDate } from '../src/test-data.js'
+import { generateDays, getDataset, insertDataset, isoDate, listDatasets, seedDefaults } from '../src/test-data.js'
 
 const SAMPLE = join(import.meta.dirname, '..', '..', 'sample', 'price_data.xlsx')
 
@@ -67,9 +69,37 @@ describe('test data management', () => {
 
     const dupe = await post(`/api/test-data/${id}/duplicate`)
     expect((await a.inject(`/api/test-data/${dupe.json().id}`)).json().name).toBe('Mine 2 (copy)')
+    // a second copy gets a fresh name instead of running into the UNIQUE constraint
+    const dupe2 = await post(`/api/test-data/${id}/duplicate`)
+    expect((await a.inject(`/api/test-data/${dupe2.json().id}`)).json().name).toBe('Mine 2 (copy 2)')
     expect((await a.inject({ method: 'DELETE', url: `/api/test-data/${id}` })).statusCode).toBe(200)
     expect((await a.inject({ method: 'DELETE', url: `/api/test-data/${id}` })).statusCode).toBe(404)
     expect((await a.inject('/api/test-data/abc')).statusCode).toBe(404)
+  })
+
+  it('refuses an empty or overlong name', async () => {
+    expect((await post('/api/test-data', { name: '', profile: 'flat', granularity: 1 })).statusCode).toBe(400)
+    expect((await post('/api/test-data', { name: 'x'.repeat(65), profile: 'flat', granularity: 1 })).statusCode).toBe(400)
+    expect((await post('/api/test-data', { name: ' padded ', profile: 'flat', granularity: 1 })).statusCode).toBe(200)
+  })
+
+  it('refuses a description that is not a string or is over 200 characters', async () => {
+    expect((await post('/api/test-data', { name: 'Bad desc', description: 5, profile: 'flat', granularity: 1 })).statusCode).toBe(400)
+    expect((await post('/api/test-data', { name: 'Long desc', description: 'y'.repeat(201), profile: 'flat', granularity: 1 })).statusCode).toBe(400)
+    expect((await post('/api/test-data', { name: 'Good desc', description: 'fine', profile: 'flat', granularity: 1 })).statusCode).toBe(200)
+  })
+
+  it('refuses a days list without any day', async () => {
+    const id = (await post('/api/test-data', { name: 'Days check', profile: 'flat', granularity: 1 })).json().id as number
+    expect((await a.inject({ method: 'PUT', url: `/api/test-data/${id}`, payload: { days: [] } })).statusCode).toBe(400)
+    await a.inject({ method: 'DELETE', url: `/api/test-data/${id}` })
+  })
+
+  it('a rename onto another dataset name is a conflict', async () => {
+    const id = (await post('/api/test-data', { name: 'Rename source', profile: 'flat', granularity: 1 })).json().id as number
+    const res = await a.inject({ method: 'PUT', url: `/api/test-data/${id}`, payload: { name: 'A1 tiered-tariff' } })
+    expect(res.statusCode).toBe(409)
+    expect(res.json().detail).toContain('already exists')
   })
 
   it('previews unsaved edits without storing them', async () => {
@@ -169,5 +199,98 @@ describe('a Chinese region name for new test data', () => {
     expect(names).toContain('示例区')
     expect(names).not.toContain('XX')
     await a.close()
+  })
+})
+
+describe('generated price days follow their profile', () => {
+  it('the doc example keeps the worked-example prices, flat is one price all day', () => {
+    const [doc] = generateDays('doc-example', 1, 1, 1)
+    expect(doc).toHaveLength(24)
+    expect(doc[0]).toBe(0.3)
+    expect(doc[18]).toBe(1.0)
+    expect(generateDays('flat', 2, 1, 1)).toEqual([Array(24).fill(0.5), Array(24).fill(0.5)])
+  })
+
+  it('two-levels switches at noon, single-peak peaks around 13:00, double-peak has two maxima', () => {
+    const [two] = generateDays('two-levels', 1, 1, 1)
+    expect(two.every((p, h) => (h < 12 ? p === 0.2 : p === 0.9))).toBe(true)
+    const [peak] = generateDays('single-peak', 1, 1, 1)
+    // slots are labelled by their centre (h = index + 0.5), so the slot centred on 12.5 wins
+    expect(peak.indexOf(Math.max(...peak))).toBe(12)
+    const [double] = generateDays('double-peak', 1, 1, 1)
+    const firstHalf = double.slice(0, 12)
+    const secondHalf = double.slice(12)
+    expect(Math.max(...firstHalf)).toBeGreaterThan(0.6)
+    expect(Math.max(...secondHalf)).toBeGreaterThan(0.75)
+    expect(Math.min(...double)).toBeLessThan(0.45)
+  })
+
+  it('the last-hour peak is 1.0 at the end of the day, and day k is shifted so days differ', () => {
+    const [day0, day1] = generateDays('last-hour-peak', 2, 1, 1)
+    expect(day0[23]).toBe(1.0)
+    expect(day0[22]).toBe(1.0)
+    expect(day0[0]).toBeCloseTo(0.32, 5) // 0.3 + 0.2*|sin(0.5/4)|
+    expect(day1[0]).toBeCloseTo(0.34, 5) // the shift adds 0.02 per day
+    expect(day1[23]).toBeCloseTo(1.02, 5) // the shift also moves the flat top of day 1
+  })
+
+  it('random stays in its range and the same seed reproduces the same day', () => {
+    const [a, b] = generateDays('random', 2, 0.5, 42)
+    expect(a).toHaveLength(48) // 48 half-hour slots per day
+    for (const day of [a, b]) {
+      for (const p of day) {
+        expect(p).toBeGreaterThanOrEqual(0.2)
+        expect(p).toBeLessThanOrEqual(1.0)
+        expect(Math.abs(p * 100 - Math.round(p * 100))).toBeLessThan(1e-9) // rounded to cents
+      }
+    }
+    expect(generateDays('random', 1, 0.5, 42)).toEqual([a])
+    expect(generateDays('random', 1, 0.5, 43)).not.toEqual([a])
+  })
+})
+
+describe('seedDefaults keeps the built-in scenarios fresh', () => {
+  it('removes stale built-in rows, keeps user datasets, and is idempotent', async () => {
+    const file = join(tmpdir(), `seed-defaults-${Date.now()}.db`)
+    new DatabaseSync(file).close() // openDb refuses a missing file: make the empty one first
+    const a = await buildApp({ dbPath: file, samplePath: SAMPLE })
+    await a.close()
+    const db = new DatabaseSync(file)
+    // a built-in dataset whose name the current build no longer ships
+    insertDataset(db, {
+      name: 'stale-builtin',
+      description: 'from an older version',
+      profile: 'flat',
+      chargeMin: 480,
+      dischargeMin: 240,
+      granularity: 1,
+      startOffset: 0,
+      builtIn: true,
+      region: '',
+      days: [[0.5]],
+    })
+    insertDataset(db, {
+      name: 'user-kept',
+      description: 'a dataset the user made',
+      profile: 'flat',
+      chargeMin: 480,
+      dischargeMin: 240,
+      granularity: 1,
+      startOffset: 0,
+      builtIn: false,
+      region: '',
+      days: [[0.5]],
+    })
+
+    seedDefaults(db)
+    const names = listDatasets(db).map((d) => d.name)
+    expect(names).not.toContain('stale-builtin')
+    expect(names).toContain('user-kept')
+    expect(getDataset(db, listDatasets(db).find((d) => d.name === 'user-kept')!.id)!.days).toEqual([[0.5]])
+
+    const count = listDatasets(db).length
+    seedDefaults(db) // built-ins already present: nothing is added twice
+    expect(listDatasets(db)).toHaveLength(count)
+    db.close()
   })
 })

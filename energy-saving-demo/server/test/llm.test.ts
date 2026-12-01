@@ -7,7 +7,7 @@
  * LLM settings on the Manage page and the optional LLM intent step. The provider is a stub, so no network is used.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { checkBaseUrl, maskKey, readTaskParams } from '../src/llm.js'
+import { checkBaseUrl, maskKey, providerOf, readTaskParams } from '../src/llm.js'
 import { BASE, importXlsx, makeApp, post, priceRows, put, xlsx, type App } from './helpers.js'
 
 // This file tests the settings themselves, so it starts with none (helpers.ts sets some for the other tests).
@@ -50,6 +50,29 @@ describe('helpers', () => {
     (u) => expect(() => checkBaseUrl(u)).toThrow(),
   )
   it('accepts a public https URL and drops a trailing slash', () => expect(checkBaseUrl('https://api.groq.com/openai/v1/')).toBe('https://api.groq.com/openai/v1'))
+})
+
+describe('no key saved yet', () => {
+  it('the connection test reports that no API key is saved', async () => {
+    const r = await post(app, '/api/admin/llm/test', {}, ADMIN)
+    expect(r.statusCode).toBe(400)
+    expect(r.json().detail).toContain('no API key is saved')
+  })
+})
+
+describe('providerOf', () => {
+  // LLM_PROVIDER is not needed: the host of the base URL names the provider, an unknown host is a server of your own.
+  it.each([
+    ['', 'deepseek'],
+    ['https://api.deepseek.com', 'deepseek'],
+    ['https://www.deepseek.com/v1', 'deepseek'],
+    ['https://openrouter.ai/api/v1', 'openrouter'],
+    ['https://api.groq.com/openai/v1', 'groq'],
+    ['https://generativelanguage.googleapis.com/v1', 'gemini'],
+    ['https://api.x.ai/v1', 'xai'],
+    ['https://llm.corp.local/v1', 'custom'],
+    ['not a url at all', 'custom'],
+  ])('maps %s to %s', (url, expected) => expect(providerOf(url)).toBe(expected))
 })
 
 describe('GET/PUT /api/admin/llm', () => {
@@ -101,6 +124,12 @@ describe('test connection', () => {
     expect(j.ok).toBe(false)
     expect(j.error).toContain('401')
     expect(j.error).not.toContain(SECRET)
+  })
+  it('reports a 200 answer that is not JSON, such as a gateway login page', async () => {
+    reply = () => new Response('<html>gateway login page</html>', { status: 200 })
+    const j = (await post(app, '/api/admin/llm/test', {}, ADMIN)).json()
+    expect(j.ok).toBe(false)
+    expect(j.error).toBe('provider answer is not JSON')
   })
 })
 
@@ -175,6 +204,60 @@ describe('settings from environment variables', () => {
       expect((await fresh.inject({ url: '/api/admin/llm', headers: ADMIN })).json().settings).toMatchObject({ enabled: false, hasKey: false })
       await fresh.close()
     } finally {
+      delete process.env.LLM_ENABLED
+    }
+  })
+
+  it('a custom server without a model name asks the server for its model list, once', async () => {
+    const keep = { ...process.env }
+    process.env.LLM_BASE_URL = 'http://llm-internal.test/v1'
+    process.env.LLM_API_KEY = 'internal-key'
+    process.env.LLM_ENABLED = 'true'
+    delete process.env.LLM_MODEL
+    let modelRequests = 0
+    try {
+      const fresh = await makeApp((async (url, init) => {
+        if (String(url).endsWith('/models')) {
+          modelRequests++
+          return new Response(JSON.stringify({ data: [{ id: 'srv-model-1' }, { id: 5 }] }), { status: 200 })
+        }
+        return reply()
+      }) as unknown as typeof fetch)
+      reply = answer('{"intent":"query-price","date":"2026-10-24"}')
+      const j = (await fresh.inject({ method: 'POST', url: '/api/energy-saving/chat', payload: { message: "what does power cost right now", today: '2026-10-24' } })).json()
+      expect(j).toMatchObject({ engine: 'llm', intent: 'query-price' })
+      // the listed model is remembered: a second dialog does not ask /models again
+      reply = answer('{"intent":"query-price","date":"2026-10-24"}')
+      await fresh.inject({ method: 'POST', url: '/api/energy-saving/chat', payload: { message: 'and later', today: '2026-10-24' } })
+      expect(modelRequests).toBe(1)
+      await fresh.close()
+    } finally {
+      Object.assign(process.env, keep)
+      delete process.env.LLM_BASE_URL
+      delete process.env.LLM_API_KEY
+      delete process.env.LLM_ENABLED
+    }
+  })
+
+  it('a model list without a usable id fails with the address in the error', async () => {
+    const keep = { ...process.env }
+    process.env.LLM_BASE_URL = 'http://llm-empty.test/v1'
+    process.env.LLM_API_KEY = 'internal-key'
+    process.env.LLM_ENABLED = 'true'
+    delete process.env.LLM_MODEL
+    try {
+      const fresh = await makeApp((async (url) =>
+        String(url).endsWith('/models')
+          ? new Response(JSON.stringify({ data: [{ id: 5 }] }), { status: 200 })
+          : new Response('{}', { status: 200 })) as unknown as typeof fetch)
+      const res = await fresh.inject({ method: 'POST', url: '/api/energy-saving/chat', payload: { message: 'price today', today: '2026-10-24' } })
+      expect(res.statusCode).toBe(502)
+      expect(res.json().detail).toContain('llm-empty.test')
+      await fresh.close()
+    } finally {
+      Object.assign(process.env, keep)
+      delete process.env.LLM_BASE_URL
+      delete process.env.LLM_API_KEY
       delete process.env.LLM_ENABLED
     }
   })

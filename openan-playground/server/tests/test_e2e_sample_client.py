@@ -33,9 +33,26 @@ from a2a_t.core.standard_templates import SUBSCRIBE_INCIDENT_URI
 from google.protobuf.json_format import MessageToDict, ParseDict
 
 from openan_debug.agent.agent_card import build_agent_card_payload
+from openan_debug.config import Settings
 from tests.conftest import SUBSCRIBE_INCIDENT_URI as SEED_URI
+from tests.conftest import TEST_ENV
 
 PORT = 9911
+
+
+@pytest.fixture()
+def settings(tmp_path):
+    """变体池桩数据回传专用：关闭数据集检索以隔离被测行为（优先级说明见 test_agent_app.py）。"""
+    env_path = tmp_path / ".env"
+    env_path.write_text(TEST_ENV, encoding="utf-8")
+    return Settings(
+        db_path=tmp_path / "test.db",
+        jwt_secret="test-secret",
+        admin_password="admin-pass-01",
+        language="zh-CN",
+        env_path=env_path,
+        dataset_search=False,
+    )
 
 
 def _start_server(app):
