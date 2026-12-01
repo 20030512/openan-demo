@@ -126,6 +126,13 @@ def test_inference_reaches_dataset_matching():
 
 
 def test_workflow_host_capabilities():
+    """工作流宿主身份由实例配置声明（agent.json workflow.enabled → base.py 追加能力），
+    不靠卡片 skill 承载：an-l4-live-streaming-agent 声明了 workflow → 带
+    workflow-orchestration；service-assurance-stub 只声明 multi-agent-orchestration，
+    不带 workflow-orchestration（编排中心的 workflow-orchestration skill 属编排中心宿主）。"""
+    host = load_agent_instance(agent_registry.agents_dir() / "an-l4-live-streaming-agent")
+    assert "workflow-orchestration" in host.capabilities()
     obj = load_agent_instance(agent_registry.agents_dir() / "service-assurance-stub")
     caps = obj.capabilities()
-    assert "workflow-orchestration" in caps and "multi-agent-orchestration" in caps
+    assert "multi-agent-orchestration" in caps
+    assert "workflow-orchestration" not in caps
