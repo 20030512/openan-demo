@@ -84,7 +84,11 @@ def build_gateway_app(
     settings,
 ) -> FastAPI:
     """把全部实例挂载到 /agents/<id>/ 前缀下，共享一个 SQLite engine。"""
-    define = {"version": 1, "defaults": define_defaults, "instances": [i for _, i in instances]}
+    instances = [
+        (directory, {**instance, "publicUrl": f"{public_url_base}/agents/{instance['id']}"})
+        for directory, instance in instances
+    ]
+    define = {"version": 1, "defaults": define_defaults, "instances": [instance for _, instance in instances]}
     engine = make_engine(settings)
     init_db(engine, settings)
 
@@ -116,11 +120,10 @@ def build_gateway_app(
         # Agent 子类：agents/<id>/agent.py 承载差异化能力（无 agent.py 时为基类），
         # 与独立实例模式保持一致。
         agent = load_agent_instance(agent_dir)
-        prefixed = {**instance, "publicUrl": f"{public_url_base}/agents/{agent_id}"}
-        app = build_runner_app(prefixed, define, settings, agent=agent, engine=engine)
+        app = build_runner_app(instance, define, settings, agent=agent, engine=engine)
         gateway.mount(f"/agents/{agent_id}", app)
         print(
-            f"[gateway] /agents/{agent_id}/ -> {prefixed.get('agentName') or instance.get('name')}",
+            f"[gateway] /agents/{agent_id}/ -> {instance.get('agentName') or instance.get('name')}",
             flush=True,
         )
 
